@@ -30,6 +30,7 @@ func TestParseRequest(t *testing.T) {
 		{line: "*.example.co.uk\n", entry: "*.example.co.uk"},
 		{line: "not a name!\n", err: "invalid"},
 		{line: "!ads.example\n", err: "only allowing"},
+		{line: "+ads.example\n", err: "only the user"},
 	} {
 		r, err := parseRequest(tc.line)
 		if tc.err != "" {
@@ -51,9 +52,9 @@ func TestParseRequest(t *testing.T) {
 func TestAnswerFromLists(t *testing.T) {
 	dir := t.TempDir()
 	perm := filepath.Join(dir, "network.list")
-	os.WriteFile(perm, []byte("*.example.org\napi.example.com:8443\n!ads.example.org\n"), 0o600)
+	os.WriteFile(perm, []byte("*.example.org\napi.example.com:8443\n!ads.example.org\n!*.corp.example\n!!secret.corp.example\n"), 0o600)
 	ephemeral := filepath.Join(dir, "ephemeral.list")
-	os.WriteFile(ephemeral, []byte("!*.tracker.example\n"), 0o600)
+	os.WriteFile(ephemeral, []byte("!*.tracker.example\n+dgx.corp.example:443\n+secret.corp.example\n"), 0o600)
 	lists := readLists(perm, ephemeral, filepath.Join(dir, "missing.list"))
 	for entry, want := range map[string]string{
 		"pkg.example.org":      control.AnswerAlreadyAllowed,
@@ -66,6 +67,10 @@ func TestAnswerFromLists(t *testing.T) {
 		"*.ads.example.org":     control.AnswerBlocked,
 		"a.b.tracker.example":   control.AnswerBlocked,
 		"*.tracker.example:443": control.AnswerBlocked,
+		// A + entry wins over a !, for its own ports, and loses to a !!.
+		"dgx.corp.example:443": control.AnswerAlreadyAllowed,
+		"dgx.corp.example:22":  control.AnswerBlocked,
+		"secret.corp.example":  control.AnswerBlocked,
 	} {
 		if got := answerFromLists(lists, entry); got != want {
 			t.Errorf("answerFromLists(%q) = %q, want %q", entry, got, want)

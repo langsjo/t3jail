@@ -168,13 +168,41 @@ func TestParseBlocksRejectsPorts(t *testing.T) {
 	if _, err := parseBlocks([]string{"x.example:443"}); err == nil {
 		t.Error("a block with ports parsed")
 	}
-	got, err := parseBlocks([]string{"ads.example", "!*.t.example", "10.9.0.0/16"})
+	if _, err := parseBlocks([]string{"+x.example"}); err == nil {
+		t.Error("an allow parsed as a block")
+	}
+	got, err := parseBlocks([]string{"ads.example", "!*.t.example", "10.9.0.0/16", "!!b.example"})
 	if err != nil {
 		t.Fatal(err)
 	}
 	for _, e := range got {
 		if !e.Block {
 			t.Errorf("%v is not a block", e)
+		}
+	}
+}
+
+func TestNetAllowNamesTheEntryThatWinsOverABlock(t *testing.T) {
+	inst := testInstance(t)
+	fakeDaemon(t, inst)
+	if err := runCLI("net", "block", "198.51.0.0/16", "!!*.corp.example"); err != nil {
+		t.Fatal(err)
+	}
+	for entry, want := range map[string]string{
+		"198.51.100.7:443":     "allow '+198.51.100.7:443'",
+		"+a.corp.example":      "allow '++a.corp.example'",
+		"+198.51.100.8":        "",
+		"++b.corp.example":     "",
+		"198.0.0.0/8":          "", // only partly blocked
+		"unrelated.example:22": "",
+	} {
+		out := captureStdout(t, func() {
+			if err := runCLI("net", "allow", entry); err != nil {
+				t.Fatal(err)
+			}
+		})
+		if blocked := strings.Contains(out, "stays blocked"); blocked != (want != "") || !strings.Contains(out, want) {
+			t.Errorf("allow %s printed %q, want %q", entry, out, want)
 		}
 	}
 }

@@ -45,6 +45,11 @@ func TestNormalize(t *testing.T) {
 			in:   []Destination{dest("2001:db8::/32", 22, 22), dest("198.51.100.0/24", 22, 22)},
 			want: []Destination{dest("198.51.100.0/24", 22, 22), dest("2001:db8::/32", 22, 22)},
 		},
+		{
+			name: "levels stay separate",
+			in:   []Destination{dest("10.0.0.0/8", 443, 443), {Prefix: netip.MustParsePrefix("10.1.0.1/32"), Ports: PortRange{TCP, 443, 443}, Level: 1}},
+			want: []Destination{dest("10.0.0.0/8", 443, 443), {Prefix: netip.MustParsePrefix("10.1.0.1/32"), Ports: PortRange{TCP, 443, 443}, Level: 1}},
+		},
 	}
 	for _, c := range cases {
 		got := Normalize(c.in)
@@ -54,7 +59,7 @@ func TestNormalize(t *testing.T) {
 		// Normalizing must never change what is allowed.
 		for _, d := range c.in {
 			for _, port := range []uint16{d.Ports.First, d.Ports.Last} {
-				if !Covers(got, d.Prefix.Addr(), d.Ports.Proto, port) {
+				if AllowLevel(got, d.Prefix.Addr(), d.Ports.Proto, port) < d.Level {
 					t.Errorf("%s: lost %v port %d", c.name, d.Prefix, port)
 				}
 			}

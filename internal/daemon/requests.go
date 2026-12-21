@@ -146,6 +146,9 @@ func parseRequest(line string) (control.NetRequest, error) {
 	if e.Block {
 		return control.NetRequest{}, errors.New("only allowing can be requested")
 	}
+	if e.Level > 0 {
+		return control.NetRequest{}, errors.New("only the user can allow a name despite a block")
+	}
 	// "*.co.uk" or "*.github.io" would cover sites of unrelated owners.
 	if _, err := publicsuffix.EffectiveTLDPlusOne(e.Name); e.Kind == netrules.KindWildcard && err != nil {
 		return control.NetRequest{}, fmt.Errorf("*.%s is too broad", e.Name)
@@ -173,21 +176,25 @@ func (d *Daemon) answerNow(entry string) string {
 	return ""
 }
 
-// answerFromLists answers a request the lists decide: blocked (also when
-// another entry allows it), or already allowed. A wildcard request counts as
-// blocked when its own name is.
+// answerFromLists answers a request the lists decide: already allowed, or
+// blocked with no allow that wins over the block. A wildcard request counts
+// as blocked when its own name is.
 func answerFromLists(lists []*netrules.List, entry string) string {
 	e, err := netrules.Parse(entry)
 	if err != nil {
 		return ""
 	}
-	if slices.ContainsFunc(lists, func(l *netrules.List) bool { return l.Blocked(e.Name) }) {
-		return control.AnswerBlocked
+	blockLevel := 0
+	for _, l := range lists {
+		blockLevel = max(blockLevel, l.BlockLevel(e.Name))
 	}
 	for _, l := range lists {
-		if slices.ContainsFunc(l.Entries(), func(a netrules.Entry) bool { return a.Covers(e) }) {
+		if slices.ContainsFunc(l.Entries(), func(a netrules.Entry) bool { return a.Level >= blockLevel && a.Covers(e) }) {
 			return control.AnswerAlreadyAllowed
 		}
+	}
+	if blockLevel > 0 {
+		return control.AnswerBlocked
 	}
 	return ""
 }

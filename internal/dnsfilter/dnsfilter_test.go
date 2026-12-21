@@ -46,7 +46,7 @@ func (g *fakeGrants) Update(remove, add []netrules.Destination) error {
 	}
 	for _, d := range add {
 		for _, e := range g.elems {
-			if e.Prefix.Overlaps(d.Prefix) && e.Ports.Proto == d.Ports.Proto && e.Ports.First <= d.Ports.Last && d.Ports.First <= e.Ports.Last {
+			if e.Level == d.Level && e.Prefix.Overlaps(d.Prefix) && e.Ports.Proto == d.Ports.Proto && e.Ports.First <= d.Ports.Last && d.Ports.First <= e.Ports.Last {
 				panic(fmt.Sprintf("%s overlaps %s", key(d), key(e)))
 			}
 		}
@@ -68,7 +68,7 @@ func (g *fakeGrants) list() []string {
 }
 
 func key(d netrules.Destination) string {
-	s := d.Prefix.Addr().String() + ":" + itoa(d.Ports.First)
+	s := strings.Repeat("+", d.Level) + d.Prefix.Addr().String() + ":" + itoa(d.Ports.First)
 	if d.Ports.Last != d.Ports.First {
 		s += "-" + itoa(d.Ports.Last)
 	}
@@ -238,6 +238,46 @@ func TestCNAMEIntoABlockedNameIsRefused(t *testing.T) {
 	if !strings.Contains(h.log.String(), "blocked\tA\tmetrics.example.com\tmetrics.example.com eu.tracker.example") {
 		t.Errorf("log: %q", h.log.String())
 	}
+}
+
+func TestPlusEntryWinsOverABlock(t *testing.T) {
+	h := newHarness(t, "!*.example.com\n+www.example.com:443\n!*.cdn.example\n", zone{
+		"A www.example.com.": {
+			"www.example.com. 60 IN CNAME eu.cdn.example.",
+			"eu.cdn.example. 60 IN A 192.0.2.80",
+		},
+		"A ads.example.com.": {"ads.example.com. 60 IN A 192.0.2.66"},
+	})
+	// In blocklist mode the name opens only the ports of its + entry.
+	h.setMode(netrules.Blocklist)
+	h.query("www.example.com", dns.TypeA)
+	if resp := h.query("ads.example.com", dns.TypeA); resp.Rcode != dns.RcodeRefused {
+		t.Errorf("rcode %s", dns.RcodeToString[resp.Rcode])
+	}
+	h.wantGrants("+192.0.2.80:443")
+
+	// Changing its marker moves the grant between levels.
+	h.setList("!*.example.com\n++www.example.com:443\n!*.cdn.example\n")
+	h.wantGrants("++192.0.2.80:443")
+	// A longer block of its CNAME target revokes it.
+	h.setList("!*.example.com\n++www.example.com:443\n!!!*.cdn.example\n")
+	h.wantGrants()
+}
+
+func TestBlockedCNAMETargetLeavesOnlyWinningPorts(t *testing.T) {
+	h := newHarness(t, "www.example.com\n+www.example.com:22\n!*.cdn.example\n", zone{
+		"A www.example.com.": {"www.example.com. 60 IN A 192.0.2.80"},
+		"AAAA www.example.com.": {
+			"www.example.com. 60 IN CNAME eu.cdn.example.",
+			"eu.cdn.example. 60 IN AAAA 2001:db8::80",
+		},
+	})
+	h.query("www.example.com", dns.TypeA)
+	h.wantGrants("192.0.2.80:80", "192.0.2.80:443", "+192.0.2.80:22")
+
+	// This lookup goes through a CNAME whose block the plain entry loses to.
+	h.query("www.example.com", dns.TypeAAAA)
+	h.wantGrants("+192.0.2.80:22", "+2001:db8::80:22")
 }
 
 func TestCNAMEChainIsFollowedAndUnrelatedRecordsIgnored(t *testing.T) {
@@ -499,7 +539,7 @@ func TestOldestNamesAreForgottenBeyondTheLimit(t *testing.T) {
 	maxResolvedNames = 50
 	for i := range maxResolvedNames + 1 {
 		addr := netip.AddrFrom4([4]byte{198, 51, byte(i >> 8), byte(i)})
-		if err := h.filter.grant(fmt.Sprintf("n%d.example", i), []netip.Addr{addr}); err != nil {
+		if err := h.filter.grant([]string{fmt.Sprintf("n%d.example", i)}, []netip.Addr{addr}); err != nil {
 			t.Fatal(err)
 		}
 	}

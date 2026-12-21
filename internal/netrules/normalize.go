@@ -5,14 +5,24 @@ import (
 	"slices"
 )
 
-// Normalize turns destinations into an equivalent set without overlaps, which
-// nft interval sets require: port ranges of the same prefix are merged, and a
+// Normalize turns destinations into equivalent ones that do not overlap within
+// a level, as each level has its own nft interval sets, which require it: port ranges of the same prefix are merged, and a
 // prefix inside another loses the ports the outer one already allows.
 func Normalize(dests []Destination) []Destination {
+	var out []Destination
+	for level := range MaxLevel + 1 {
+		out = append(out, normalizeLevel(dests, level)...)
+	}
+	return out
+}
+
+func normalizeLevel(dests []Destination, level int) []Destination {
 	byPrefix := map[netip.Prefix][]PortRange{}
 	for _, d := range dests {
-		p := d.Prefix.Masked()
-		byPrefix[p] = append(byPrefix[p], d.Ports)
+		if d.Level == level {
+			p := d.Prefix.Masked()
+			byPrefix[p] = append(byPrefix[p], d.Ports)
+		}
 	}
 	for p, ports := range byPrefix {
 		byPrefix[p] = mergeRanges(slices.Clone(ports))
@@ -34,7 +44,7 @@ func Normalize(dests []Destination) []Destination {
 			}
 		}
 		for _, r := range ports {
-			out = append(out, Destination{Prefix: p, Ports: r})
+			out = append(out, Destination{Prefix: p, Ports: r, Level: level})
 		}
 	}
 	slices.SortFunc(out, compareDestinations)
@@ -73,13 +83,14 @@ func subtractRanges(a, b []PortRange) []PortRange {
 	return out
 }
 
-// Covers reports whether some destination in dests allows addr:port over
-// proto.
-func Covers(dests []Destination, addr netip.Addr, proto Proto, port uint16) bool {
+// AllowLevel returns the highest level at which dests allow addr:port over
+// proto, or -1 if they do not.
+func AllowLevel(dests []Destination, addr netip.Addr, proto Proto, port uint16) int {
+	level := -1
 	for _, d := range dests {
 		if d.Prefix.Contains(addr) && d.Ports.Proto == proto && port >= d.Ports.First && port <= d.Ports.Last {
-			return true
+			level = max(level, d.Level)
 		}
 	}
-	return false
+	return level
 }

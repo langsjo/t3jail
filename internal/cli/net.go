@@ -36,12 +36,22 @@ TCP unless they end in /udp, e.g. :53/udp or :443,443/udp (HTTP/3). Without
 :PORTS, TCP ports 80 and 443 are allowed.
 
 Blocks (` + "`t3jail net block`" + `, lines starting with ! in network.list) win
-over any entry that allows the same name or address:
+over entries that allow the same name or address:
 
   !ads.example        this name; also refused when another name is a CNAME
                       alias for it
   !*.ads.example      this name and all names below it
   !198.51.100.0/24    an address or network, on every port and protocol
+
+An entry with a longer marker (up to 3) wins over a shorter one, and + wins
+over ! of the same length:
+
+  +good.ads.example   allow despite a ! entry, for its name or its addresses
+  !!bad.ads.example   block despite a + entry; quote it for the shell: '!!...'
+  ++198.51.100.7      allow despite a !! entry
+
+Names never open private and host networks, whatever their marker; only
+address entries do.
 
 Changes apply immediately to a running VM. Already resolved addresses stay
 allowed until the entry that caused them is removed or the VM restarts.
@@ -61,7 +71,8 @@ func newNetAllowCmd() *cobra.Command {
 		Use:   "allow <entry>...",
 		Short: "Allow destinations until the VM stops, or permanently with -p",
 		Example: `  t3jail net allow example.com '*.npmjs.org'
-  t3jail net allow -p github.com:22`,
+  t3jail net allow -p github.com:22
+  t3jail net allow +good.ads.example    # despite a ! block`,
 		Args: cobra.MinimumNArgs(1),
 		RunE: func(cmd *cobra.Command, args []string) error {
 			entries, err := parseEntries(args)
@@ -93,8 +104,10 @@ func allowEntries(ctx context.Context, inst paths.Instance, entries []netrules.E
 	}
 	var unblocked []netrules.Entry
 	for _, e := range entries {
-		if e.Kind != netrules.KindPrefix && (lists.persistent.Blocked(e.Name) || lists.ephemeral.Blocked(e.Name)) {
-			fmt.Printf("%s stays blocked by a block entry (see `t3jail net list`)\n", e)
+		if level := max(blockLevel(lists.persistent, e), blockLevel(lists.ephemeral, e)); level > e.Level {
+			override := e
+			override.Level = level
+			fmt.Printf("%s stays blocked by a block entry (see `t3jail net list`); `t3jail net allow '%s'` wins over it\n", e, override)
 		} else {
 			unblocked = append(unblocked, e)
 		}
@@ -109,15 +122,32 @@ func allowEntries(ctx context.Context, inst paths.Instance, entries []netrules.E
 	return nil
 }
 
+// blockLevel returns the highest level of l's blocks that cover the allow e
+// entirely, 0 if there are none.
+func blockLevel(l *netrules.List, e netrules.Entry) int {
+	if e.Kind != netrules.KindPrefix {
+		return l.BlockLevel(e.Name)
+	}
+	level := 0
+	for _, b := range l.BlockedPrefixes() {
+		if b.Prefix.Bits() <= e.Prefix.Bits() && b.Prefix.Contains(e.Prefix.Addr()) {
+			level = max(level, b.Level)
+		}
+	}
+	return level
+}
+
 func newNetBlockCmd() *cobra.Command {
 	var persistent bool
 	cmd := &cobra.Command{
 		Use:   "block <entry>...",
 		Short: "Block destinations until the VM stops, or permanently with -p",
-		Long: `Block names or addresses, whatever else allows them. A blocked name is
-refused by the VM's DNS; a blocked address on every port and protocol.
-Connections to newly blocked addresses are cut.`,
+		Long: `Block names or addresses, also when a plain entry allows them. A blocked
+name is refused by the VM's DNS; a blocked address on every port and protocol.
+Connections to newly blocked addresses are cut. Give the entry with !! to win
+over + entries too (see ` + "`t3jail net --help`" + `).`,
 		Example: `  t3jail net block -p '*.ads.example'
+  t3jail net block '!!bad.ads.example'
   t3jail net block 198.51.100.0/24`,
 		Args: cobra.MinimumNArgs(1),
 		RunE: func(cmd *cobra.Command, args []string) error {
@@ -143,11 +173,14 @@ Connections to newly blocked addresses are cut.`,
 	return cmd
 }
 
-// parseBlocks parses block arguments, with or without the leading !.
+// parseBlocks parses block arguments; without a leading ! they get one.
 func parseBlocks(args []string) ([]netrules.Entry, error) {
 	blocks := make([]string, len(args))
 	for i, arg := range args {
-		blocks[i] = "!" + strings.TrimPrefix(strings.TrimSpace(arg), "!")
+		blocks[i] = strings.TrimSpace(arg)
+		if !strings.HasPrefix(blocks[i], "!") {
+			blocks[i] = "!" + blocks[i]
+		}
 	}
 	return parseEntries(blocks)
 }

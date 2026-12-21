@@ -70,8 +70,13 @@ func RenderRuleset(abi guestabi.ABI) (string, error) {
 	if err != nil {
 		return "", err
 	}
+	var levels []int
+	for level := netrules.MaxLevel; level >= 0; level-- {
+		levels = append(levels, level)
+	}
 	var b strings.Builder
 	err = tmpl.Execute(&b, map[string]any{
+		"Levels":   levels,
 		"Tap":      TapName,
 		"Gateway4": abi.Gateway4,
 		"Gateway6": abi.Gateway6,
@@ -96,10 +101,22 @@ func (f *Firewall) SetHostNets(prefixes []netip.Prefix) error {
 }
 
 // SetBlocks replaces the address blocks.
-func (f *Firewall) SetBlocks(prefixes []netip.Prefix) error {
-	v4, v6 := splitPrefixes(prefixes)
-	return f.Apply(replaceSet("deny4", v4) + replaceSet("deny6", v6))
+func (f *Firewall) SetBlocks(blocks []netrules.PrefixBlock) error {
+	var script strings.Builder
+	for level := 1; level <= netrules.MaxLevel; level++ {
+		var prefixes []netip.Prefix
+		for _, b := range blocks {
+			if b.Level == level {
+				prefixes = append(prefixes, b.Prefix)
+			}
+		}
+		v4, v6 := splitPrefixes(prefixes)
+		script.WriteString(replaceSet(levelSet("deny4", level), v4) + replaceSet(levelSet("deny6", level), v6))
+	}
+	return f.Apply(script.String())
 }
+
+func levelSet(name string, level int) string { return fmt.Sprintf("%s_%d", name, level) }
 
 func splitPrefixes(prefixes []netip.Prefix) (v4, v6 []string) {
 	for _, p := range prefixes {
@@ -115,8 +132,12 @@ func splitPrefixes(prefixes []netip.Prefix) (v4, v6 []string) {
 // SetPrefixAllows replaces the explicit address allows. dests must be
 // normalized (netrules.Normalize).
 func (f *Firewall) SetPrefixAllows(dests []netrules.Destination) error {
-	v4, v6 := splitElements(dests)
-	return f.Apply(replaceSet("cidr_allow4", v4) + replaceSet("cidr_allow6", v6))
+	var script strings.Builder
+	for level := range netrules.MaxLevel + 1 {
+		v4, v6 := splitElements(dests, level)
+		script.WriteString(replaceSet(levelSet("cidr_allow4", level), v4) + replaceSet(levelSet("cidr_allow6", level), v6))
+	}
+	return f.Apply(script.String())
 }
 
 // UpdateDNSAllows removes and adds resolved destinations in one transaction,
@@ -136,8 +157,12 @@ func (f *Firewall) SetUnfiltered(unfiltered bool) error {
 	return f.Apply(script)
 }
 
-func splitElements(elems []netrules.Destination) (v4, v6 []string) {
+// splitElements formats the elements of one level.
+func splitElements(elems []netrules.Destination, level int) (v4, v6 []string) {
 	for _, e := range elems {
+		if e.Level != level {
+			continue
+		}
 		if e.Prefix.Addr().Is4() {
 			v4 = append(v4, nftElement(e))
 		} else {
@@ -148,11 +173,13 @@ func splitElements(elems []netrules.Destination) (v4, v6 []string) {
 }
 
 func changeElements(verb string, elems []netrules.Destination) string {
-	v4, v6 := splitElements(elems)
 	var b strings.Builder
-	for set, items := range map[string][]string{"dns_allow4": v4, "dns_allow6": v6} {
-		if len(items) > 0 {
-			fmt.Fprintf(&b, "%s element inet t3jail %s { %s }\n", verb, set, strings.Join(items, ", "))
+	for level := range netrules.MaxLevel + 1 {
+		v4, v6 := splitElements(elems, level)
+		for set, items := range map[string][]string{"dns_allow4": v4, "dns_allow6": v6} {
+			if len(items) > 0 {
+				fmt.Fprintf(&b, "%s element inet t3jail %s { %s }\n", verb, levelSet(set, level), strings.Join(items, ", "))
+			}
 		}
 	}
 	return b.String()

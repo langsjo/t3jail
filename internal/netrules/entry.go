@@ -12,6 +12,11 @@
 //	!ads.example        a block: wins over any entry that allows the name,
 //	!*.ads.example      or for addresses, the address; no ports
 //	!198.51.100.0/24
+//	+good.ads.example   an allow that wins over ! entries, but not over !!
+//
+// Each entry has a level, its number of leading ! or +. A longer marker wins
+// over a shorter one, and + wins over ! of the same length:
+// plain < ! < + < !! < ++ < !!! < +++.
 package netrules
 
 import (
@@ -63,9 +68,16 @@ func (r PortRange) Contains(o PortRange) bool {
 // DefaultPorts apply to entries without an explicit port list.
 var DefaultPorts = []PortRange{{TCP, 80, 80}, {TCP, 443, 443}}
 
+// MaxLevel bounds the number of leading ! or +: the firewall has a fixed group
+// of sets for each level.
+const MaxLevel = 3
+
 type Entry struct {
-	// Block makes the entry refuse what it matches, whatever else allows it.
+	// Block makes the entry refuse what it matches instead of allowing it.
 	Block bool
+	// Level is the number of leading ! or +. An allow wins over the blocks of
+	// its own level and below. Plain allows have level 0, blocks at least 1.
+	Level int
 	Kind  Kind
 	// Name is lower-case without a trailing dot; for wildcards the "*." is
 	// stripped.
@@ -97,8 +109,8 @@ func (e Entry) MatchesName(name string) bool {
 }
 
 // String is the canonical form, used to compare and store entries.
-// Covers reports whether e allows everything the name entry o allows.
-// Address entries are never covered: they are not matched by name. Blocks
+// Covers reports whether e allows everything the name entry o allows, leaving
+// levels aside. Address entries are never covered: they are not matched by name. Blocks
 // allow nothing and are never covered.
 func (e Entry) Covers(o Entry) bool {
 	if e.Block || o.Block {
@@ -138,9 +150,11 @@ func (e Entry) String() string {
 			host = "[" + host + "]"
 		}
 	}
+	marker := "+"
 	if e.Block {
-		host = "!" + host
+		marker = "!"
 	}
+	host = strings.Repeat(marker, e.Level) + host
 	if e.Ports == nil {
 		return host
 	}
@@ -167,7 +181,15 @@ func formatPrefix(p netip.Prefix) string {
 // Parse parses one entry.
 func Parse(s string) (Entry, error) {
 	s = strings.TrimSpace(s)
-	rest, block := strings.CutPrefix(s, "!")
+	rest := strings.TrimLeft(s, "!+")
+	marker := s[:len(s)-len(rest)]
+	block := strings.HasPrefix(marker, "!")
+	if strings.Contains(marker, "!") && strings.Contains(marker, "+") {
+		return Entry{}, fmt.Errorf("%q: start an entry with either ! or +, not both", s)
+	}
+	if len(marker) > MaxLevel {
+		return Entry{}, fmt.Errorf("%q: at most %d leading ! or +", s, MaxLevel)
+	}
 	if rest == "" {
 		return Entry{}, errors.New("empty entry")
 	}
@@ -179,7 +201,7 @@ func Parse(s string) (Entry, error) {
 	if err != nil {
 		return Entry{}, err
 	}
-	e.Block = block
+	e.Block, e.Level = block, len(marker)
 	if block && portSpec != nil {
 		return Entry{}, fmt.Errorf("%q: blocks cover all ports; leave out the ports", s)
 	}

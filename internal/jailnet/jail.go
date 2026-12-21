@@ -144,7 +144,12 @@ func (j *Jail) Reload(context.Context, control.Empty) (control.Empty, error) {
 		}
 		j.mode = mode
 	}
-	if err := j.setAddressRules(list, mode); err != nil {
+	// Open mode ignores blocks.
+	var blocks []netrules.PrefixBlock
+	if mode != netrules.Open {
+		blocks = list.BlockedPrefixes()
+	}
+	if err := j.setAddressRules(list, blocks); err != nil {
 		return control.Empty{}, fmt.Errorf("address entries: %w", err)
 	}
 	if err := j.filter.SetList(list); err != nil {
@@ -157,8 +162,9 @@ func (j *Jail) Reload(context.Context, control.Empty) (control.Empty, error) {
 		if err := j.fw.SetUnfiltered(false); err != nil {
 			return control.Empty{}, fmt.Errorf("closing the firewall: %w", err)
 		}
-		cutUnallowed(j.guest, j.gateways, append(slices.Clone(j.prefixAllows), j.filter.Granted()...))
+		cutUnallowed(j.guest, j.gateways, slices.Concat(j.prefixAllows, j.filter.Granted()))
 	}
+	cutBlocked(j.guest, blocks, slices.Concat(j.prefixAllows, j.filter.Granted()))
 	j.mode = mode
 	return control.Empty{}, nil
 }
@@ -172,18 +178,12 @@ func (j *Jail) expireGrants() {
 	}
 }
 
-// setAddressRules applies the list's address blocks and allows. Open mode
-// ignores blocks. Must hold j.mu.
-func (j *Jail) setAddressRules(list *netrules.List, mode netrules.Mode) error {
-	var blocks []netip.Prefix
-	if mode != netrules.Open {
-		blocks = list.BlockedPrefixes()
-	}
+// setAddressRules applies address blocks and the list's address allows. Must
+// hold j.mu.
+func (j *Jail) setAddressRules(list *netrules.List, blocks []netrules.PrefixBlock) error {
 	if err := j.fw.SetBlocks(blocks); err != nil {
 		return err
 	}
-	cutBlocked(j.guest, blocks)
-
 	var dests []netrules.Destination
 	for _, r := range list.Prefixes() {
 		dests = append(dests, r.Destinations()...)
@@ -259,16 +259,17 @@ func (g dnsGrants) Update(remove, add []netrules.Destination) error {
 }
 
 // cutConnections ends established connections that removed allowed and kept
-// does not, which the firewall's established rule would otherwise let
-// continue. It runs after the firewall changed and is best effort: new
-// connections are already refused, a missed one only runs its course.
+// does not, or only at a lower level, where a block may win. The firewall's
+// established rule would otherwise let them continue. It runs after the
+// firewall changed and is best effort: new connections are already refused, a
+// missed one only runs its course.
 func cutConnections(removed, kept []netrules.Destination) {
 	if len(removed) == 0 {
 		return
 	}
 	err := cutFlows(func(f conntrack.Flow) bool {
 		addr, proto, port := flowDestination(f)
-		return netrules.Covers(removed, addr, proto, port) && !netrules.Covers(kept, addr, proto, port)
+		return netrules.AllowLevel(removed, addr, proto, port) > netrules.AllowLevel(kept, addr, proto, port)
 	})
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "t3jail: ending connections to removed destinations: %v\n", err)
@@ -285,27 +286,34 @@ func cutUnallowed(guest, gateways []netip.Addr, allowed []netrules.Destination) 
 		if !slices.Contains(guest, src) || slices.Contains(gateways, addr) {
 			return false
 		}
-		return !netrules.Covers(allowed, addr, proto, port)
+		return netrules.AllowLevel(allowed, addr, proto, port) < 0
 	})
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "t3jail: ending connections made while the allowlist was off: %v\n", err)
 	}
 }
 
-// cutBlocked ends the guest's connections into blocked prefixes. Best effort,
-// like cutConnections.
-func cutBlocked(guest []netip.Addr, blocks []netip.Prefix) {
+// cutBlocked ends the guest's connections into blocked prefixes, except those
+// that allowed wins over. Best effort, like cutConnections.
+func cutBlocked(guest []netip.Addr, blocks []netrules.PrefixBlock, allowed []netrules.Destination) {
 	if len(blocks) == 0 {
 		return
 	}
 	err := cutFlows(func(f conntrack.Flow) bool {
-		addr, _, _ := flowDestination(f)
+		addr, proto, port := flowDestination(f)
 		return slices.Contains(guest, f.TupleOrig.IP.SourceAddress.Unmap()) &&
-			slices.ContainsFunc(blocks, func(p netip.Prefix) bool { return p.Contains(addr) })
+			blockWins(blocks, allowed, addr, proto, port)
 	})
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "t3jail: ending connections to blocked addresses: %v\n", err)
 	}
+}
+
+func blockWins(blocks []netrules.PrefixBlock, allowed []netrules.Destination, addr netip.Addr, proto netrules.Proto, port uint16) bool {
+	level := netrules.AllowLevel(allowed, addr, proto, port)
+	return slices.ContainsFunc(blocks, func(b netrules.PrefixBlock) bool {
+		return b.Prefix.Contains(addr) && b.Level > level
+	})
 }
 
 func flowDestination(f conntrack.Flow) (netip.Addr, netrules.Proto, uint16) {

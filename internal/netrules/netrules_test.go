@@ -30,6 +30,9 @@ func TestParseCanonical(t *testing.T) {
 		"!*.ads.example":         "!*.ads.example",
 		"!198.51.100.0/24":       "!198.51.100.0/24",
 		"![2001:db8::/32]":       "!2001:db8::/32",
+		"!!ads.example":          "!!ads.example",
+		"+*.example.com:22":      "+*.example.com:22",
+		"+++[2001:db8::1]:443":   "+++[2001:db8::1]:443",
 	}
 	for in, want := range cases {
 		e, err := Parse(in)
@@ -51,7 +54,7 @@ func TestParseRejects(t *testing.T) {
 		"", "*", "*.", "a..b", "-a.com", "a-.com", "ex ample.com", "foo*.com", "a.*.com",
 		"github.com:", "github.com:0", "github.com:70000", "github.com:443-80", "github.com:x",
 		"github.com:53/icmp", "github.com:/udp", "github.com:53/",
-		"!", "!!a.com", "!a.com:443", "![2001:db8::1]:53/udp", "! a.com",
+		"!", "+", "!+a.com", "+!a.com", "!!!!a.com", "++++a.com", "!!a.com:443", "+ a.com", "!a.com:443", "![2001:db8::1]:53/udp", "! a.com",
 		"203.0.113.7/24",   // host bits set
 		"[2001:db8::1:443", // missing ]
 		"[2001:db8::1]443", // missing :
@@ -94,16 +97,61 @@ func TestPortsForNameUnionsMatchingEntries(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	ports, ok := l.PortsForName("github.com")
-	if !ok || !slices.Equal(ports, []PortRange{{TCP, 22, 22}, {TCP, 80, 80}, {TCP, 443, 443}}) {
-		t.Errorf("github.com ports = %v, %v", ports, ok)
+	if ports := l.PortsForName("github.com", 0); !ports.Equal(LevelPorts{{{TCP, 22, 22}, {TCP, 80, 80}, {TCP, 443, 443}}}) {
+		t.Errorf("github.com ports = %v", ports)
 	}
-	ports, ok = l.PortsForName("api.github.com")
-	if !ok || !slices.Equal(ports, []PortRange{{TCP, 22, 22}}) {
-		t.Errorf("api.github.com ports = %v, %v (exact ports only)", ports, ok)
+	if ports := l.PortsForName("api.github.com", 0); !ports.Equal(LevelPorts{{{TCP, 22, 22}}}) {
+		t.Errorf("api.github.com ports = %v (exact ports only)", ports)
 	}
-	if _, ok := l.PortsForName("example.com"); ok {
+	if !l.PortsForName("example.com", 0).Empty() {
 		t.Error("unlisted name matched")
+	}
+}
+
+func TestLongerMarkersWin(t *testing.T) {
+	https := []PortRange{{TCP, 443, 443}}
+	for _, tc := range []struct {
+		list string
+		want LevelPorts
+	}{
+		{"x.example:443\n!*.example\n", LevelPorts{}},
+		{"+x.example:443\n!*.example\n", LevelPorts{1: https}},
+		{"+x.example:443\n!!*.example\n", LevelPorts{}},
+		{"++x.example:443\n!!*.example\n", LevelPorts{2: https}},
+		{"++x.example:443\n!!!*.example\n", LevelPorts{}},
+		{"+++x.example:443\n!!!*.example\n", LevelPorts{3: https}},
+		// Only the entry that wins opens its ports.
+		{"x.example\n+x.example:443\n!x.example\n", LevelPorts{1: https}},
+		{"x.example:22\n+x.example:443\n", LevelPorts{0: {{TCP, 22, 22}}, 1: https}},
+	} {
+		l, err := ParseList([]byte(tc.list))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got := l.PortsForName("x.example", l.BlockLevel("x.example")); !got.Equal(tc.want) {
+			t.Errorf("%q: ports %v, want %v", tc.list, got, tc.want)
+		}
+	}
+}
+
+func TestBlockLevelFollowsCNAMEs(t *testing.T) {
+	l, err := ParseList([]byte("+x.example\n!x.example\n!!*.cdn.example\n!edge.example\n+edge.example\n"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct {
+		chain []string
+		want  int
+	}{
+		{[]string{"x.example"}, 1},
+		{[]string{"x.example", "a.cdn.example"}, 2},
+		{[]string{"free.example", "a.cdn.example"}, 2},
+		// The target's own + wins over its block.
+		{[]string{"free.example", "edge.example"}, 0},
+	} {
+		if got := l.BlockLevel(tc.chain...); got != tc.want {
+			t.Errorf("BlockLevel(%v) = %d, want %d", tc.chain, got, tc.want)
+		}
 	}
 }
 
@@ -112,22 +160,18 @@ func TestBlocksAreSeparateFromAllows(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	for name, want := range map[string]bool{
-		"ads.example.com":       true,
-		"x.ads.example.com":     false,
-		"track.example.com":     true,
-		"a.b.track.example.com": true,
-		"www.example.com":       false,
+	for name, want := range map[string]int{
+		"ads.example.com":       1,
+		"x.ads.example.com":     0,
+		"track.example.com":     1,
+		"a.b.track.example.com": 1,
+		"www.example.com":       0,
 	} {
-		if got := l.Blocked(name); got != want {
-			t.Errorf("Blocked(%q) = %v, want %v", name, got, want)
+		if got := l.BlockLevel(name); got != want {
+			t.Errorf("BlockLevel(%q) = %v, want %v", name, got, want)
 		}
 	}
-	// The allowing entry still matches: the filter checks Blocked first.
-	if _, ok := l.PortsForName("ads.example.com"); !ok {
-		t.Error("blocks changed PortsForName")
-	}
-	if got := l.BlockedPrefixes(); !slices.Equal(got, []netip.Prefix{netip.MustParsePrefix("10.1.0.0/16")}) {
+	if got := l.BlockedPrefixes(); !slices.Equal(got, []PrefixBlock{{netip.MustParsePrefix("10.1.0.0/16"), 1}}) {
 		t.Errorf("BlockedPrefixes = %v", got)
 	}
 	if got := l.Prefixes(); len(got) != 1 || got[0].Prefix != netip.MustParsePrefix("10.0.0.0/8") {
@@ -176,7 +220,7 @@ func TestDefaultListParses(t *testing.T) {
 		t.Fatal(err)
 	}
 	for _, name := range []string{"cache.nixos.org", "github.com", "api.github.com", "codeload.github.com", "objects.githubusercontent.com"} {
-		if _, ok := l.PortsForName(name); !ok {
+		if l.PortsForName(name, 0).Empty() {
 			t.Errorf("default list does not allow %s", name)
 		}
 	}
@@ -186,8 +230,8 @@ func TestPrefixes(t *testing.T) {
 	l, _ := ParseList([]byte("192.168.1.50:22\n[2001:db8::/32]\nexample.com\n"))
 	got := l.Prefixes()
 	want := []PrefixRule{
-		{netip.MustParsePrefix("192.168.1.50/32"), []PortRange{{TCP, 22, 22}}},
-		{netip.MustParsePrefix("2001:db8::/32"), DefaultPorts},
+		{netip.MustParsePrefix("192.168.1.50/32"), []PortRange{{TCP, 22, 22}}, 0},
+		{netip.MustParsePrefix("2001:db8::/32"), DefaultPorts, 0},
 	}
 	if len(got) != 2 || got[0].Prefix != want[0].Prefix || !slices.Equal(got[0].Ports, want[0].Ports) || got[1].Prefix != want[1].Prefix || !slices.Equal(got[1].Ports, want[1].Ports) {
 		t.Fatalf("got %+v", got)

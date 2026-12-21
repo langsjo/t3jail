@@ -42,13 +42,19 @@ type Filter struct {
 	// In open mode the filter answers every name, granting only listed ones:
 	// the firewall lets everything through meanwhile.
 	mode netrules.Mode
-	// Addresses handed out per queried name, with when they last were, kept
-	// so that list and mode changes can recompute exactly which destinations
-	// are still justified.
-	resolved map[string]map[netip.Addr]time.Time
+	// What was handed out per queried name, kept so that list and mode
+	// changes can recompute exactly which destinations are still justified.
+	resolved map[string]*resolution
 	// granted holds each address's merged ports, as the firewall has them.
-	granted map[netip.Addr][]netrules.PortRange
+	granted map[netip.Addr]netrules.LevelPorts
 	now     func() time.Time
+}
+
+type resolution struct {
+	// chain is the name and the CNAMEs its latest lookup went through.
+	chain []string
+	// addrs are the addresses handed out, with when they last were.
+	addrs map[netip.Addr]time.Time
 }
 
 // maxResolvedNames bounds the grants a guest can pile up by looking up many
@@ -73,8 +79,8 @@ func New(list *netrules.List, upstream string, grants Grants, haveIPv6 func() bo
 		log:      log,
 		list:     list,
 		mode:     netrules.Allowlist,
-		resolved: map[string]map[netip.Addr]time.Time{},
-		granted:  map[netip.Addr][]netrules.PortRange{},
+		resolved: map[string]*resolution{},
+		granted:  map[netip.Addr]netrules.LevelPorts{},
 		now:      time.Now,
 	}
 }
@@ -92,16 +98,15 @@ func (f *Filter) ServeDNS(w dns.ResponseWriter, req *dns.Msg) {
 
 	f.mu.Lock()
 	mode := f.mode
-	blocked := mode != netrules.Open && f.list.Blocked(name)
-	_, allowed := f.portsFor(name)
+	allowed := !f.portsFor(name).Empty()
+	blocked := !allowed && f.list.BlockLevel(name) > 0
 	f.mu.Unlock()
-	if blocked {
-		f.logf("blocked\t%s\t%s", qtype, name)
-		reply(w, new(dns.Msg).SetRcode(req, dns.RcodeRefused))
-		return
-	}
 	if !allowed && mode != netrules.Open {
-		f.logf("refused\t%s\t%s", qtype, name)
+		verdict := "refused"
+		if blocked {
+			verdict = "blocked"
+		}
+		f.logf("%s\t%s\t%s", verdict, qtype, name)
 		reply(w, new(dns.Msg).SetRcode(req, dns.RcodeRefused))
 		return
 	}
@@ -125,7 +130,7 @@ func (f *Filter) ServeDNS(w dns.ResponseWriter, req *dns.Msg) {
 
 	chain := chainNames(resp, q.Name)
 	f.mu.Lock()
-	blockedTarget := f.mode != netrules.Open && slices.ContainsFunc(chain, f.list.Blocked)
+	blockedTarget := f.mode != netrules.Open && f.portsFor(chain...).Empty()
 	f.mu.Unlock()
 	// A CNAME into a blocked name, as trackers use to look first-party.
 	if blockedTarget {
@@ -138,7 +143,7 @@ func (f *Filter) ServeDNS(w dns.ResponseWriter, req *dns.Msg) {
 	if allowed {
 		// The firewall must know the addresses before the guest does, or
 		// its first connection races the set update.
-		if err := f.grant(name, addrs); err != nil {
+		if err := f.grant(chain, addrs); err != nil {
 			f.logf("error\t%s\t%s\t%v", qtype, name, err)
 			reply(w, new(dns.Msg).SetRcode(req, dns.RcodeServerFailure))
 			return
@@ -174,22 +179,28 @@ func (f *Filter) exchange(req *dns.Msg, overTCP bool) (*dns.Msg, error) {
 	return resp, err
 }
 
-func (f *Filter) grant(name string, addrs []netip.Addr) error {
+func (f *Filter) grant(chain []string, addrs []netip.Addr) error {
 	f.mu.Lock()
 	defer f.mu.Unlock()
-	ports, ok := f.portsFor(name)
-	if !ok || len(addrs) == 0 {
+	ports := f.portsFor(chain...)
+	if ports.Empty() || len(addrs) == 0 {
 		// The list or mode changed while the query was in flight.
 		return nil
 	}
-	known := f.resolved[name]
+	known := f.resolved[chain[0]]
 	if known == nil {
-		known = map[netip.Addr]time.Time{}
-		f.resolved[name] = known
+		known = &resolution{chain: chain, addrs: map[netip.Addr]time.Time{}}
+		f.resolved[chain[0]] = known
 	}
+	portsChanged := !f.portsFor(known.chain...).Equal(ports)
+	known.chain = chain
 	now := f.now()
 	for _, addr := range addrs {
-		known[addr] = now
+		known.addrs[addr] = now
+	}
+	if portsChanged {
+		// The name now goes through other CNAMEs, with other blocks.
+		return f.recompute()
 	}
 	if len(f.resolved) > maxResolvedNames {
 		f.forgetOldest()
@@ -197,26 +208,26 @@ func (f *Filter) grant(name string, addrs []netip.Addr) error {
 	}
 	// Only these addresses change: each one's ports are the union over the
 	// names that resolved to it, and those already include what it has.
-	want := map[netip.Addr][]netrules.PortRange{}
+	want := map[netip.Addr]netrules.LevelPorts{}
 	for _, addr := range addrs {
-		want[addr] = netrules.MergePorts(append(slices.Clone(f.granted[addr]), ports...))
+		want[addr] = f.granted[addr].Merge(ports)
 	}
 	return f.apply(want)
 }
 
-// portsFor returns the ports a lookup of name opens, if any. Must hold f.mu.
-func (f *Filter) portsFor(name string) ([]netrules.PortRange, bool) {
+// portsFor returns the ports a lookup of chain[0] opens that went through the
+// rest of chain as CNAMEs. Must hold f.mu.
+func (f *Filter) portsFor(chain ...string) netrules.LevelPorts {
 	if f.mode == netrules.Open {
 		// Grants for listed names keep them working once the mode changes.
-		return f.list.PortsForName(name)
+		return f.list.PortsForName(chain[0], 0)
 	}
-	if f.list.Blocked(name) {
-		return nil, false
+	blockLevel := f.list.BlockLevel(chain...)
+	ports := f.list.PortsForName(chain[0], blockLevel)
+	if f.mode == netrules.Blocklist && blockLevel == 0 {
+		ports[0] = allPorts
 	}
-	if f.mode == netrules.Blocklist {
-		return allPorts, true
-	}
-	return f.list.PortsForName(name)
+	return ports
 }
 
 // forgetOldest forgets the least recently looked up tenth of the names, so
@@ -227,9 +238,9 @@ func (f *Filter) forgetOldest() {
 		last time.Time
 	}
 	byAge := make([]named, 0, len(f.resolved))
-	for name, addrs := range f.resolved {
+	for name, r := range f.resolved {
 		var last time.Time
-		for _, t := range addrs {
+		for _, t := range r.addrs {
 			if t.After(last) {
 				last = t
 			}
@@ -259,13 +270,13 @@ func (f *Filter) Expire() error {
 		return nil
 	}
 	cutoff := f.now().Add(-blocklistTTL)
-	for name, addrs := range f.resolved {
-		for addr, at := range addrs {
+	for name, r := range f.resolved {
+		for addr, at := range r.addrs {
 			if at.Before(cutoff) {
-				delete(addrs, addr)
+				delete(r.addrs, addr)
 			}
 		}
-		if len(addrs) == 0 {
+		if len(r.addrs) == 0 {
 			delete(f.resolved, name)
 		}
 	}
@@ -295,36 +306,33 @@ func (f *Filter) SetList(list *netrules.List) error {
 // recompute grants exactly what the resolved names justify under the list
 // and mode, and forgets names that justify nothing. Must hold f.mu.
 func (f *Filter) recompute() error {
-	want := map[netip.Addr][]netrules.PortRange{}
-	for name, addrs := range f.resolved {
-		ports, ok := f.portsFor(name)
-		if !ok {
+	want := map[netip.Addr]netrules.LevelPorts{}
+	for name, r := range f.resolved {
+		ports := f.portsFor(r.chain...)
+		if ports.Empty() {
 			delete(f.resolved, name)
 			continue
 		}
-		for addr := range addrs {
-			want[addr] = append(want[addr], ports...)
+		for addr := range r.addrs {
+			want[addr] = want[addr].Merge(ports)
 		}
-	}
-	for addr, ports := range want {
-		want[addr] = netrules.MergePorts(ports)
 	}
 	// Addresses no name justifies any more lose their ports.
 	for addr := range f.granted {
 		if _, ok := want[addr]; !ok {
-			want[addr] = nil
+			want[addr] = netrules.LevelPorts{}
 		}
 	}
 	return f.apply(want)
 }
 
 // apply gives each address in want exactly its (merged) ports, in one update.
-// Grants are single addresses, so merged ports never overlap in the set.
-func (f *Filter) apply(want map[netip.Addr][]netrules.PortRange) error {
+// Grants are single addresses, so merged ports never overlap within a level.
+func (f *Filter) apply(want map[netip.Addr]netrules.LevelPorts) error {
 	var remove, add []netrules.Destination
 	for addr, ports := range want {
 		old := f.granted[addr]
-		if slices.Equal(old, ports) {
+		if old.Equal(ports) {
 			continue
 		}
 		remove = append(remove, destinations(addr, old)...)
@@ -339,7 +347,7 @@ func (f *Filter) apply(want map[netip.Addr][]netrules.PortRange) error {
 		return err
 	}
 	for addr, ports := range want {
-		if len(ports) == 0 {
+		if ports.Empty() {
 			delete(f.granted, addr)
 		} else {
 			f.granted[addr] = ports
@@ -379,11 +387,13 @@ func canonicalName(name string) string {
 	return strings.ToLower(strings.TrimSuffix(name, "."))
 }
 
-func destinations(addr netip.Addr, ports []netrules.PortRange) []netrules.Destination {
+func destinations(addr netip.Addr, ports netrules.LevelPorts) []netrules.Destination {
 	prefix := netip.PrefixFrom(addr, addr.BitLen())
-	dests := make([]netrules.Destination, 0, len(ports))
-	for _, p := range ports {
-		dests = append(dests, netrules.Destination{Prefix: prefix, Ports: p})
+	var dests []netrules.Destination
+	for level, ranges := range ports {
+		for _, p := range ranges {
+			dests = append(dests, netrules.Destination{Prefix: prefix, Ports: p, Level: level})
+		}
 	}
 	return dests
 }

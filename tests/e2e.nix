@@ -238,6 +238,16 @@ pkgs.testers.runNixOSTest {
         t3jail("net unblock ${ip.allowed} ${ip.allowed6}")
         assert reaches("http://allowed.test")
 
+    with subtest("longer markers win"):
+        t3jail("net block ${ip.allowed}")
+        t3jail("net allow +allowed.test:80")
+        assert reaches("http://allowed.test", "-4")
+        t3jail("net block '!!${ip.allowed}'")
+        assert not reaches("http://allowed.test", "-4")
+        t3jail("net unblock ${ip.allowed} '!!${ip.allowed}'")
+        t3jail("net remove +allowed.test:80")
+        assert reaches("http://allowed.test", "-4")
+
     with subtest("IPv6"):
         # Positive control: the host itself reaches it.
         host.succeed("curl -sS -g --max-time 5 http://[${ip.allowed6}]/")

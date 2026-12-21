@@ -61,8 +61,8 @@ func TestFirewallOperationsApplyToRealNft(t *testing.T) {
 		{Prefix: netip.MustParsePrefix("192.168.1.50/32"), Ports: netrules.PortRange{Proto: netrules.UDP, First: 53, Last: 53}},
 	}))
 	// Overlapping blocks are merged by the set.
-	must(fw.SetBlocks([]netip.Prefix{netip.MustParsePrefix("198.18.0.0/24"), netip.MustParsePrefix("2001:db8:1::/48")}))
-	must(fw.SetBlocks([]netip.Prefix{netip.MustParsePrefix("203.0.113.0/24"), netip.MustParsePrefix("203.0.113.128/25"), netip.MustParsePrefix("2001:db8:2::/48")}))
+	must(fw.SetBlocks([]netrules.PrefixBlock{{Prefix: netip.MustParsePrefix("198.18.0.0/24"), Level: 2}, {Prefix: netip.MustParsePrefix("2001:db8:1::/48"), Level: 1}}))
+	must(fw.SetBlocks([]netrules.PrefixBlock{{Prefix: netip.MustParsePrefix("203.0.113.0/24"), Level: 1}, {Prefix: netip.MustParsePrefix("203.0.113.128/25"), Level: 1}, {Prefix: netip.MustParsePrefix("2001:db8:2::/48"), Level: 1}}))
 	keep := netrules.Destination{Prefix: netip.MustParsePrefix("140.82.121.4/32"), Ports: netrules.PortRange{Proto: netrules.TCP, First: 443, Last: 443}}
 	gone := netrules.Destination{Prefix: netip.MustParsePrefix("140.82.121.5/32"), Ports: netrules.PortRange{Proto: netrules.TCP, First: 443, Last: 443}}
 	v6 := netrules.Destination{Prefix: netip.MustParsePrefix("2606:50c0:8000::154/128"), Ports: netrules.PortRange{Proto: netrules.TCP, First: 22, Last: 22}}

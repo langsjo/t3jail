@@ -92,6 +92,16 @@ Blocks win over everything that allows the same destination:
     t3jail net block 198.51.100.0/24         # every port and protocol
     t3jail net unblock '*.ads.example'
 
+To make an exception to a block, start the entry with `+`. A longer marker (up
+to 3) wins over a shorter one, and `+` wins over `!` of the same length, so the
+order is plain, `!`, `+`, `!!`, `++`, `!!!`, `+++`:
+
+    t3jail net block 198.51.100.0/24
+    t3jail net allow +files.example:443      # reachable despite the block
+    t3jail net block '!!198.51.100.66'       # blocked despite any + entry
+
+A `+` name wins over blocks of the name and of the addresses it resolves to.
+
 A blocked name is refused by the VM's DNS, also when an allowed name is a
 CNAME alias for it; a blocked address is refused by the firewall.
 
@@ -101,8 +111,8 @@ immediately; removing an entry also cuts its open connections.
 
 Private, loopback, link-local, CGNAT and other special-purpose ranges, and the
 host's own addresses and local networks (followed live, so a VPN coming up is
-covered), are blocked even if an allowed name resolves to them. An explicit
-address or network entry overrides that block.
+covered), are blocked even if an allowed name resolves to them, also one with
+`+`. An explicit address or network entry overrides that block.
 
 Agents can ask for a blocked name instead of working around it:
 
