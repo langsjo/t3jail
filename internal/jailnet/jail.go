@@ -11,6 +11,7 @@ import (
 	"os"
 	"slices"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/miekg/dns"
@@ -34,6 +35,7 @@ type Jail struct {
 	modeFiles     netrules.ModeFiles
 	guest         []netip.Addr
 	gateways      []netip.Addr
+	hostNets      atomic.Pointer[[]netip.Prefix]
 
 	mu           sync.Mutex
 	prefixAllows []netrules.Destination
@@ -59,7 +61,7 @@ func startJail(abi guestabi.ABI, spec HelperSpec) (*Jail, error) {
 	if err := j.fw.Init(abi); err != nil {
 		return nil, err
 	}
-	if err := j.fw.SetHostNets(spec.HostNets); err != nil {
+	if _, err := j.SetHostNets(context.Background(), HostNetsRequest{Prefixes: spec.HostNets}); err != nil {
 		return nil, err
 	}
 	list, err := j.readList()
@@ -73,6 +75,7 @@ func startJail(abi guestabi.ABI, spec HelperSpec) (*Jail, error) {
 	}
 	upstream := net.JoinHostPort(DNSForward, "53")
 	j.filter = dnsfilter.New(list, upstream, dnsGrants{j.fw}, haveIPv6Route, logFile)
+	j.filter.Protected = j.protected
 	if _, err := j.Reload(context.Background(), control.Empty{}); err != nil {
 		return nil, err
 	}
@@ -199,7 +202,16 @@ func (j *Jail) setAddressRules(list *netrules.List, blocks []netrules.PrefixBloc
 }
 
 func (j *Jail) SetHostNets(_ context.Context, req HostNetsRequest) (control.Empty, error) {
-	return control.Empty{}, j.fw.SetHostNets(req.Prefixes)
+	if err := j.fw.SetHostNets(req.Prefixes); err != nil {
+		return control.Empty{}, err
+	}
+	j.hostNets.Store(&req.Prefixes)
+	return control.Empty{}, nil
+}
+
+// protected reports whether addr is in a network only address entries open.
+func (j *Jail) protected(addr netip.Addr) bool {
+	return blockedByDefault(addr) || slices.ContainsFunc(*j.hostNets.Load(), func(p netip.Prefix) bool { return p.Contains(addr) })
 }
 
 func (j *Jail) serveAPI(socket string) error {

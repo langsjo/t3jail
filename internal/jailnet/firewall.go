@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"net/netip"
 	"os/exec"
+	"slices"
 	"strings"
 	"text/template"
 
@@ -30,6 +31,14 @@ var (
 		"2001:db8::/32", "fc00::/7", "fe80::/10", "ff00::/8",
 	}
 )
+
+// blockedByDefault reports whether addr is in one of the special-purpose
+// ranges.
+func blockedByDefault(addr netip.Addr) bool {
+	return slices.ContainsFunc(slices.Concat(defaultBlocked4, defaultBlocked6), func(p string) bool {
+		return netip.MustParsePrefix(p).Contains(addr)
+	})
+}
 
 // nftElement formats a destination as an `addr . proto . ports` set element.
 func nftElement(e netrules.Destination) string {

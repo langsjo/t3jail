@@ -388,7 +388,10 @@ func newNetLogCmd() *cobra.Command {
 	cmd := &cobra.Command{
 		Use:   "log",
 		Short: "Show the VM's DNS queries and whether they were allowed",
-		Args:  cobra.NoArgs,
+		Long: `Show the VM's DNS queries and whether they were allowed. An address after an
+allowed name is marked if the firewall refuses connections to it. Connections
+themselves are not logged.`,
+		Args: cobra.NoArgs,
 		RunE: func(cmd *cobra.Command, _ []string) error {
 			inst, err := instance()
 			if err != nil {

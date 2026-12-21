@@ -154,6 +154,11 @@ type PrefixBlock struct {
 	Level  int
 }
 
+// String returns the entry the block came from.
+func (b PrefixBlock) String() string {
+	return Entry{Block: true, Level: b.Level, Kind: KindPrefix, Prefix: b.Prefix}.String()
+}
+
 // Prefixes returns the explicit address entries that allow.
 func (l *List) Prefixes() []PrefixRule {
 	var out []PrefixRule

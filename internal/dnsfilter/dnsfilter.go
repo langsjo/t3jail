@@ -33,6 +33,9 @@ type Filter struct {
 	// HaveIPv6 reports whether the guest can reach anything over IPv6.
 	// Without it, AAAA answers would make clients try IPv6 first and stall.
 	HaveIPv6 func() bool
+	// Protected reports whether an address is in a private or host network,
+	// which names do not open. Only used for the log; may be nil.
+	Protected func(netip.Addr) bool
 
 	logMu sync.Mutex
 	log   io.Writer
@@ -148,7 +151,7 @@ func (f *Filter) ServeDNS(w dns.ResponseWriter, req *dns.Msg) {
 			reply(w, new(dns.Msg).SetRcode(req, dns.RcodeServerFailure))
 			return
 		}
-		f.logf("allowed\t%s\t%s\t%s", qtype, name, joinAddrs(addrs))
+		f.logf("allowed\t%s\t%s\t%s", qtype, name, f.describeAddrs(chain, addrs))
 	} else {
 		f.logf("unfiltered\t%s\t%s\t%s", qtype, name, joinAddrs(addrs))
 	}
@@ -489,6 +492,50 @@ func withoutIPv6Hints(kvs []dns.SVCBKeyValue) []dns.SVCBKeyValue {
 		}
 	}
 	return kept
+}
+
+// describeAddrs lists the addresses an allowed lookup returned, and why the
+// firewall still refuses them if it does: the lookup alone looks like the VM
+// can connect.
+func (f *Filter) describeAddrs(chain []string, addrs []netip.Addr) string {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	nameLevel := 0
+	for level, ports := range f.portsFor(chain...) {
+		if len(ports) > 0 {
+			nameLevel = level
+		}
+	}
+	s := make([]string, len(addrs))
+	for i, addr := range addrs {
+		s[i] = addr.String()
+		if reason := f.refusal(addr, nameLevel); reason != "" {
+			s[i] += " (" + reason + ")"
+		}
+	}
+	return strings.Join(s, " ")
+}
+
+// refusal returns why the firewall refuses addr although a name allowed at
+// nameLevel resolved to it, or "". Must hold f.mu.
+func (f *Filter) refusal(addr netip.Addr, nameLevel int) string {
+	addrLevel := -1
+	for _, r := range f.list.Prefixes() {
+		if r.Prefix.Contains(addr) {
+			addrLevel = max(addrLevel, r.Level)
+		}
+	}
+	if f.mode != netrules.Open {
+		for _, b := range f.list.BlockedPrefixes() {
+			if b.Prefix.Contains(addr) && b.Level > max(nameLevel, addrLevel) {
+				return "refused by " + b.String()
+			}
+		}
+	}
+	if addrLevel < 0 && f.Protected != nil && f.Protected(addr) {
+		return "refused: private or host network"
+	}
+	return ""
 }
 
 func joinAddrs(addrs []netip.Addr) string {

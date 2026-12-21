@@ -280,6 +280,24 @@ func TestBlockedCNAMETargetLeavesOnlyWinningPorts(t *testing.T) {
 	h.wantGrants("+192.0.2.80:22", "+2001:db8::80:22")
 }
 
+func TestLogMarksAddressesTheFirewallRefuses(t *testing.T) {
+	h := newHarness(t, "", zone{"A www.example.com.": {"www.example.com. 60 IN A 198.51.100.7"}})
+	h.filter.Protected = func(a netip.Addr) bool { return true }
+	for _, tc := range []struct{ list, want string }{
+		{"www.example.com\n!198.51.100.0/24\n", "198.51.100.7 (refused by !198.51.100.0/24)"},
+		{"+www.example.com\n!!198.51.100.0/24\n", "198.51.100.7 (refused by !!198.51.100.0/24)"},
+		{"+www.example.com\n!198.51.100.0/24\n", "198.51.100.7 (refused: private or host network)"},
+		{"www.example.com\n+198.51.100.7\n!198.51.100.0/24\n", "198.51.100.7"},
+	} {
+		h.setList(tc.list)
+		h.query("www.example.com", dns.TypeA)
+		lines := strings.Split(strings.TrimSpace(h.log.String()), "\n")
+		if last := lines[len(lines)-1]; !strings.HasSuffix(last, "\twww.example.com\t"+tc.want) {
+			t.Errorf("%q logged %q, want %q", tc.list, last, tc.want)
+		}
+	}
+}
+
 func TestCNAMEChainIsFollowedAndUnrelatedRecordsIgnored(t *testing.T) {
 	h := newHarness(t, "github.com\n", zone{"A github.com.": {
 		"github.com. 60 IN CNAME edge.cdn.example.",
