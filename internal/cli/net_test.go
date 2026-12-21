@@ -7,6 +7,7 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -204,5 +205,38 @@ func TestNetAllowNamesTheEntryThatWinsOverABlock(t *testing.T) {
 		if blocked := strings.Contains(out, "stays blocked"); blocked != (want != "") || !strings.Contains(out, want) {
 			t.Errorf("allow %s printed %q, want %q", entry, out, want)
 		}
+	}
+}
+
+func TestNetAllowReplacesTheShorterMarker(t *testing.T) {
+	inst := testInstance(t)
+	reloads := fakeDaemon(t, inst)
+	run := func(args ...string) {
+		t.Helper()
+		if err := runCLI(append([]string{"net"}, args...)...); err != nil {
+			t.Fatal(err)
+		}
+	}
+	has := func(path, entry string) bool {
+		return slices.Contains(strings.Split(readFile(path), "\n"), entry)
+	}
+	run("allow", "-p", "x.example")
+
+	// The permanent entry must still be there once the VM stops.
+	run("allow", "+x.example")
+	if !has(inst.NetworkList(), "x.example") || !has(inst.EphemeralNetworkList(), "+x.example") {
+		t.Errorf("after a temporary +: %q, %q", readFile(inst.NetworkList()), readFile(inst.EphemeralNetworkList()))
+	}
+	run("allow", "-p", "+x.example")
+	if has(inst.NetworkList(), "x.example") || !has(inst.NetworkList(), "+x.example") {
+		t.Errorf("after a permanent +: %q", readFile(inst.NetworkList()))
+	}
+
+	// Adding an entry that is there already still cleans up.
+	os.WriteFile(inst.NetworkList(), []byte("y.example\n+y.example\n"), 0o600)
+	before := reloads.Load()
+	run("allow", "-p", "+y.example")
+	if readFile(inst.NetworkList()) != "+y.example\n" || reloads.Load() != before+1 {
+		t.Errorf("list %q, %d reloads", readFile(inst.NetworkList()), reloads.Load()-before)
 	}
 }

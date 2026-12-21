@@ -128,6 +128,10 @@ func (e Entry) Covers(o Entry) bool {
 	default:
 		return false
 	}
+	return e.coversPorts(o)
+}
+
+func (e Entry) coversPorts(o Entry) bool {
 	// Port ranges are merged, so each of o's must lie within one of e's.
 	for _, r := range o.EffectivePorts() {
 		if !slices.ContainsFunc(e.EffectivePorts(), func(a PortRange) bool { return a.Contains(r) }) {
@@ -135,6 +139,13 @@ func (e Entry) Covers(o Entry) bool {
 		}
 	}
 	return true
+}
+
+// Supersedes reports whether o has no effect next to e: the same destination
+// with a shorter marker of the same kind, and no ports that e lacks.
+func (e Entry) Supersedes(o Entry) bool {
+	return e.Block == o.Block && e.Level > o.Level &&
+		e.Kind == o.Kind && e.Name == o.Name && e.Prefix == o.Prefix && e.coversPorts(o)
 }
 
 func (e Entry) String() string {

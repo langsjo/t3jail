@@ -88,6 +88,18 @@ func (l *List) Remove(e Entry) bool {
 	return true
 }
 
+// RemoveSuperseded deletes the entries that have no effect next to e and
+// returns them.
+func (l *List) RemoveSuperseded(e Entry) []Entry {
+	var removed []Entry
+	for _, old := range l.Entries() {
+		if e.Supersedes(old) && l.Remove(old) {
+			removed = append(removed, old)
+		}
+	}
+	return removed
+}
+
 // Contains reports whether an identical entry exists.
 func (l *List) Contains(e Entry) bool { return l.index(e) >= 0 }
 

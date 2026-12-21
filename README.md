@@ -101,6 +101,8 @@ order is plain, `!`, `+`, `!!`, `++`, `!!!`, `+++`:
     t3jail net block '!!198.51.100.66'       # blocked despite any + entry
 
 A `+` name wins over blocks of the name and of the addresses it resolves to.
+Adding an entry removes the same one with a shorter marker, unless that one has
+other ports, or is permanent and the new one is not.
 
 A blocked name is refused by the VM's DNS, also when an allowed name is a
 CNAME alias for it; a blocked address is refused by the firewall.

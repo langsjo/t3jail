@@ -51,7 +51,8 @@ over ! of the same length:
   ++198.51.100.7      allow despite a !! entry
 
 Names never open private and host networks, whatever their marker; only
-address entries do.
+address entries do. Adding an entry removes the same one with a shorter
+marker, unless that one has other ports, or is permanent and the new one is not.
 
 Changes apply immediately to a running VM. Already resolved addresses stay
 allowed until the entry that caused them is removed or the VM restarts.
@@ -200,6 +201,7 @@ func addEntries(ctx context.Context, inst paths.Instance, entries []netrules.Ent
 	}
 
 	var added []netrules.Entry
+	changed := false
 	var after networkLists
 	err := withNetworkLists(inst, func(lists networkLists) error {
 		after = lists
@@ -214,6 +216,16 @@ func addEntries(ctx context.Context, inst paths.Instance, entries []netrules.Ent
 				fmt.Printf("%s is already %s\n", e, verb)
 			} else {
 				added = append(added, e)
+				changed = true
+			}
+			superseded := lists.ephemeral.RemoveSuperseded(e)
+			// A permanent entry outlives a temporary one that supersedes it.
+			if lists.persistent.Contains(e) {
+				superseded = append(superseded, lists.persistent.RemoveSuperseded(e)...)
+			}
+			for _, old := range superseded {
+				fmt.Printf("Removed %s, which %s replaces\n", old, e)
+				changed = true
 			}
 		}
 		return nil
@@ -222,7 +234,7 @@ func addEntries(ctx context.Context, inst paths.Instance, entries []netrules.Ent
 		return nil, nil, err
 	}
 	running := true
-	if len(added) > 0 {
+	if changed {
 		if running, err = applyNetwork(ctx, client); err != nil {
 			return nil, nil, err
 		}

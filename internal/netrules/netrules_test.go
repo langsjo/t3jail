@@ -264,6 +264,30 @@ func TestCovers(t *testing.T) {
 	}
 }
 
+func TestSupersedes(t *testing.T) {
+	for _, tc := range []struct {
+		entry, old string
+		want       bool
+	}{
+		{"+example.com", "example.com", true},
+		{"+example.com", "example.com:443", true},
+		{"+example.com:443", "example.com", false}, // would lose port 80
+		{"++example.com", "+example.com", true},
+		{"example.com", "+example.com", false},
+		{"example.com", "example.com", false},
+		{"+*.example.com", "example.com", false},
+		{"+example.com", "!example.com", false},
+		{"!!example.com", "!example.com", true},
+		{"!!example.com", "+example.com", false},
+		{"+198.51.100.7:443", "198.51.100.7:443", true},
+		{"+198.51.100.0/24", "198.51.100.7", false},
+	} {
+		if got := mustParse(t, tc.entry).Supersedes(mustParse(t, tc.old)); got != tc.want {
+			t.Errorf("%s supersedes %s = %v, want %v", tc.entry, tc.old, got, tc.want)
+		}
+	}
+}
+
 func mustParse(t *testing.T, s string) Entry {
 	t.Helper()
 	e, err := Parse(s)
